@@ -1,0 +1,35 @@
+# Builds CTRL+SPACE for iOS in GitHub's cloud (macOS runner with Xcode).
+# Without Apple signing secrets it produces a SIMULATOR build (CTRL-SPACE-ios-simulator.zip) for Xcode's iOS Simulator.
+# A build installable on a real iPhone needs an Apple Developer account: see docs/NATIVE_BUILDS.md.
+name: Build iOS app
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "HTTPS address of your CTRL+SPACE server, e.g. https://ctrlspace.example.org"
+        required: true
+jobs:
+  ios:
+    runs-on: macos-14
+    defaults: { run: { working-directory: mobile/capacitor } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Point the app at your server
+        env: { SERVER_URL: "${{ github.event.inputs.server_url }}" }
+        run: |
+          node -e "const f='capacitor.config.json',c=require('./'+f),u=process.env.SERVER_URL.replace(/\/+$/,'');
+          if(!/^https:\/\//.test(u)){console.error('server_url must start with https://');process.exit(1)}
+          c.server.url=u+'/app';require('fs').writeFileSync(f,JSON.stringify(c,null,2));console.log('server.url =',c.server.url)"
+      - run: npm install
+      - run: npm run ios
+      - name: Build for the iOS Simulator (unsigned)
+        run: |
+          xcodebuild -workspace ios/App/App.xcworkspace -scheme App -configuration Debug \
+            -sdk iphonesimulator -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+          cd build/Build/Products/Debug-iphonesimulator && zip -r "$GITHUB_WORKSPACE/CTRL-SPACE-ios-simulator.zip" App.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CTRL-SPACE-ios-simulator
+          path: CTRL-SPACE-ios-simulator.zip

@@ -1,0 +1,11 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    { "name": "CTRL+SPACE server (debug)", "type": "debugpy", "request": "launch", "program": "${workspaceFolder}/run.py",
+      "args": ["serve", "--port", "8000"], "cwd": "${workspaceFolder}", "console": "integratedTerminal", "justMyCode": true },
+    { "name": "Backend tests", "type": "debugpy", "request": "launch", "module": "unittest",
+      "args": ["discover", "-s", "tests"], "cwd": "${workspaceFolder}", "console": "integratedTerminal" },
+    { "name": "Demo preflight", "type": "debugpy", "request": "launch", "program": "${workspaceFolder}/run.py",
+      "args": ["preflight"], "cwd": "${workspaceFolder}", "console": "integratedTerminal" }
+  ]
+}

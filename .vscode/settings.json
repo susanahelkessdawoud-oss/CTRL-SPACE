@@ -1,0 +1,11 @@
+{
+  "python.terminal.activateEnvironment": true,
+  "python.testing.unittestEnabled": true,
+  "python.testing.pytestEnabled": false,
+  "python.testing.unittestArgs": ["-s", "./tests", "-p", "test_*.py"],
+  "python.analysis.extraPaths": ["./backend"],
+  "files.exclude": { "**/__pycache__": true },
+  "search.exclude": { "data/*.db*": true, "e2e/screenshots": true, "reports": true },
+  "files.associations": { "*.webmanifest": "json" },
+  "editor.rulers": [140]
+}

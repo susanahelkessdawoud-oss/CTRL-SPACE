@@ -1,0 +1,31 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    { "label": "1. Setup: create venv + install requirements", "type": "shell",
+      "command": "python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt",
+      "windows": { "command": "python -m venv .venv; .venv\\Scripts\\python -m pip install -r requirements.txt" }, "problemMatcher": [] },
+    { "label": "2. Setup: install Chromium for browser tests", "type": "shell",
+      "command": ".venv/bin/python -m playwright install chromium", "windows": { "command": ".venv\\Scripts\\python -m playwright install chromium" }, "problemMatcher": [] },
+    { "label": "3. Setup: create .env from template", "type": "shell",
+      "command": "test -f .env || cp .env.example .env", "windows": { "command": "if (!(Test-Path .env)) { Copy-Item .env.example .env }" }, "problemMatcher": [] },
+    { "label": "4. Create admin account", "type": "shell",
+      "command": ".venv/bin/python run.py create-admin ${input:adminEmail} \"${input:adminName}\"",
+      "windows": { "command": ".venv\\Scripts\\python run.py create-admin ${input:adminEmail} \"${input:adminName}\"" }, "problemMatcher": [] },
+    { "label": "Run: CTRL+SPACE server (http://127.0.0.1:8000 and /app)", "type": "shell", "isBackground": true,
+      "command": ".venv/bin/python run.py serve", "windows": { "command": ".venv\\Scripts\\python run.py serve" }, "problemMatcher": [] },
+    { "label": "Run: demo preflight", "type": "shell", "command": ".venv/bin/python run.py preflight", "windows": { "command": ".venv\\Scripts\\python run.py preflight" }, "problemMatcher": [] },
+    { "label": "Run: check AI provider", "type": "shell", "command": ".venv/bin/python run.py check-ai", "windows": { "command": ".venv\\Scripts\\python run.py check-ai" }, "problemMatcher": [] },
+    { "label": "Test: backend", "type": "shell", "group": "test", "command": ".venv/bin/python -m unittest discover -s tests", "windows": { "command": ".venv\\Scripts\\python -m unittest discover -s tests" }, "problemMatcher": [] },
+    { "label": "Test: desktop E2E (bash)", "type": "shell", "group": "test", "command": "bash scripts/run_e2e.sh", "problemMatcher": [] },
+    { "label": "Test: mobile app (server must be running)", "type": "shell", "group": "test",
+      "command": ".venv/bin/python e2e/mobile_app_test.py http://127.0.0.1:8000 \"iPhone 14\"", "windows": { "command": ".venv\\Scripts\\python e2e/mobile_app_test.py http://127.0.0.1:8000 \"iPhone 14\"" }, "problemMatcher": [] },
+    { "label": "Test: Arabic (server must be running)", "type": "shell", "group": "test",
+      "command": ".venv/bin/python e2e/mobile_ar_test.py http://127.0.0.1:8000", "windows": { "command": ".venv\\Scripts\\python e2e/mobile_ar_test.py http://127.0.0.1:8000" }, "problemMatcher": [] },
+    { "label": "Test: installable app (server must be running)", "type": "shell", "group": "test",
+      "command": ".venv/bin/python e2e/pwa_test.py http://127.0.0.1:8000", "windows": { "command": ".venv\\Scripts\\python e2e/pwa_test.py http://127.0.0.1:8000" }, "problemMatcher": [] }
+  ],
+  "inputs": [
+    { "id": "adminEmail", "type": "promptString", "description": "Admin email" },
+    { "id": "adminName", "type": "promptString", "description": "Admin display name", "default": "Admin" }
+  ]
+}

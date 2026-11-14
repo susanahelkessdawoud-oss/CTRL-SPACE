@@ -1,0 +1,34 @@
+# Builds an installable Android APK of CTRL+SPACE in GitHub's cloud. No local Android SDK needed.
+# GitHub → Actions → "Build Android APK" → Run workflow → enter your HTTPS server address → download the APK artifact.
+name: Build Android APK
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "HTTPS address of your CTRL+SPACE server, e.g. https://ctrlspace.example.org"
+        required: true
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: mobile/capacitor } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Point the app at your server
+        env: { SERVER_URL: "${{ github.event.inputs.server_url }}" }
+        run: |
+          node -e "const f='capacitor.config.json',c=require('./'+f),u=process.env.SERVER_URL.replace(/\/+$/,'');
+          if(!/^https:\/\//.test(u)){console.error('server_url must start with https://');process.exit(1)}
+          c.server.url=u+'/app';require('fs').writeFileSync(f,JSON.stringify(c,null,2));console.log('server.url =',c.server.url)"
+      - run: npm install
+      - run: npm run android
+      - name: Build debug APK
+        working-directory: mobile/capacitor/android
+        run: chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CTRL-SPACE-android-apk
+          path: mobile/capacitor/android/app/build/outputs/apk/debug/app-debug.apk
