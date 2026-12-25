@@ -1,14 +1,20 @@
 # CTRL+SPACE — NASA fire research explorer
 
-> **Start here:** open this folder in VS Code and follow [`docs/VSCODE_CLAUDE_SETUP.md`](docs/VSCODE_CLAUDE_SETUP.md). Claude Code reads [`CLAUDE.md`](CLAUDE.md). Status of every requirement: [`docs/MASTER_CHECKLIST.md`](docs/MASTER_CHECKLIST.md); full chat history: [`docs/CONVERSATION_LOG.md`](docs/CONVERSATION_LOG.md).
-
 CTRL+SPACE is a web application for exploring NASA research on combustion and fire in microgravity. You can search NASA reports, ask research questions and get answers built only from verified report passages, and compare experiments side by side with their sources. Missing data is shown as missing, never guessed.
 
-Built for the NASA Space Apps 2026 challenge *Flame in Freefall: SI-Powered Fire Safety Insights from Microgravity Combustion Data* — the official title, verified against the live challenge page; "SI" is the challenge's own term for "super intelligence," not "AI" as earlier drafts of this document said.
+Built for the NASA Space Apps 2026 challenge *Flame in Freefall: SI-Powered Fire Safety Insights from Microgravity Combustion Data* — "SI" is the challenge's own term for "super intelligence".
 
 > CTRL+SPACE is an independent student project. It is **not affiliated with, endorsed or certified by NASA**. All sources are public records from the NASA Technical Reports Server (NTRS).
 
 ![Home](e2e/screenshots/01-home-desktop.png)
+
+## Team
+
+Built by a team of three for NASA Space Apps 2026:
+
+- Susanah Elkess Dawoud, Team Leader
+- Judy Melouk
+- Al Amir Fahd
 
 ## Mobile app
 
@@ -43,7 +49,7 @@ CTRL+SPACE installs on phones as an app (home-screen icon, full screen, bottom t
 ## Install and run
 
 ```bash
-cd ctrl-space
+cd CTRL-SPACE
 python -m venv .venv
 # Windows:  .venv\Scripts\activate        macOS/Linux:  source .venv/bin/activate
 pip install -r requirements.txt
@@ -83,7 +89,7 @@ Imported reports start as **pending**, and their extracted passages are **unveri
 | `python run.py check-ai` | Verify the configured AI provider end to end (status, latency) |
 | `python run.py preflight` | Competition demo readiness checklist |
 | `python scripts/benchmark_retrieval.py` | Retrieval benchmark (BM25; dense models and reranker when installed) |
-| `python -m unittest discover -s tests -v` | Backend tests (73) |
+| `python -m unittest discover -s tests -v` | Backend tests (93) |
 | `bash scripts/run_e2e.sh` | Browser end-to-end tests (needs `python -m playwright install chromium`) |
 | `python scripts/evaluate.py` | Retrieval evaluation and latency, writes `eval/results.json` |
 
