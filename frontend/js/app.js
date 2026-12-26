@@ -190,7 +190,7 @@ document.addEventListener('change', async e => {
     if (t.dataset.act === 'history') { await api.updateProfile({prefs: {history: t.checked}}); S.prefs.history = t.checked; toast(t.checked ? 'History is on' : 'History turned off and deleted'); }
     if (t.dataset.draft) { const k = 'cs.draft.' + t.dataset.draft; const dft = JSON.parse(localStorage.getItem(k) || '{}'); dft[t.name] = Number(t.value); localStorage.setItem(k, JSON.stringify(dft)); }
     if (t.dataset.statusfor) { await api.admin.setStatus(t.dataset.statusfor, t.value); toast(`Report ${t.value}`); render(); }
-  } catch (err) { toast(err instanceof ApiError ? err.message : 'That action failed.'); }
+  } catch (err) { if (t.dataset.act === 'history') t.checked = !t.checked; toast(err instanceof ApiError ? err.message : 'That action failed.'); }
 });
 document.addEventListener('input', e => { if (e.target.dataset.input === 'cmpfilter') { S.cmpFilter = e.target.value; clearTimeout(S._ft); S._ft = setTimeout(() => { render(); setTimeout(() => { const i = $('[data-input=cmpfilter]'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }, 50); }, 250); } });
 document.addEventListener('submit', async e => {
@@ -237,7 +237,7 @@ document.addEventListener('submit', async e => {
       try { const r = await api.admin.ingest((v.id || '').trim()); $('#ingestout').innerHTML = `<p class="note">Imported <b>${esc(r.report_id)}</b>: ${r.pages} pages, ${r.passages} passages to review. ${esc(r.message || '')}</p>`; }
       catch (err) { $('#ingestout').innerHTML = errorBox(err, false); }
     }
-  } catch (err) { if (f.querySelector('.formerr')) fieldErrors(f, err); else toast(err instanceof ApiError ? err.message : 'That action failed.'); }
+  } catch (err) { if (err.code === 'demo_read_only') { f.reset(); toast(err.message); } if (f.querySelector('.formerr')) fieldErrors(f, err); else toast(err instanceof ApiError ? err.message : 'That action failed.'); }
   finally { if (btn && document.body.contains(btn)) btn.disabled = false; }
 });
 $('#dlg-close').addEventListener('click', () => $('#dlg').close());

@@ -6,8 +6,6 @@ Built for the NASA Space Apps 2026 challenge *Flame in Freefall: SI-Powered Fire
 
 > CTRL+SPACE is an independent student project. It is **not affiliated with, endorsed or certified by NASA**. All sources are public records from the NASA Technical Reports Server (NTRS).
 
-![Home](e2e/screenshots/01-home-desktop.png)
-
 ## Team
 
 Built by a team of three for NASA Space Apps 2026:
@@ -83,13 +81,13 @@ Imported reports start as **pending**, and their extracted passages are **unveri
 | Command | Purpose |
 |---|---|
 | `python run.py serve [--host H] [--port P]` | Start the application |
-| `python run.py create-admin EMAIL "NAME"` | Create or promote an admin (no default accounts exist) |
+| `python run.py create-admin EMAIL "NAME"` | Create or promote an admin (no admin account exists by default; demo visitors get temporary accounts) |
 | `python run.py ingest NTRS_ID` | Import a report from NASA NTRS |
 | `python run.py reset-db` | Delete the local database and re-seed |
 | `python run.py check-ai` | Verify the configured AI provider end to end (status, latency) |
 | `python run.py preflight` | Competition demo readiness checklist |
 | `python scripts/benchmark_retrieval.py` | Retrieval benchmark (BM25; dense models and reranker when installed) |
-| `python -m unittest discover -s tests -v` | Backend tests (93) |
+| `python -m unittest discover -s tests -v` | Backend tests (128) |
 | `bash scripts/run_e2e.sh` | Browser end-to-end tests (needs `python -m playwright install chromium`) |
 | `python scripts/evaluate.py` | Retrieval evaluation and latency, writes `eval/results.json` |
 
@@ -99,7 +97,7 @@ Imported reports start as **pending**, and their extracted passages are **unveri
 backend/ctrlspace/       Flask app (modular monolith)
   __init__.py            app factory, config, security headers, static frontend
   db.py                  SQLite schema (integrity rules enforced in SQL), seeding, audit
-  api/__init__.py        31 HTTP endpoints, validation, auth checks, error format
+  api/__init__.py        HTTP endpoints, validation, auth checks, error format
   services/              search (BM25), assistant (RAG + citation validation),
                          experiments (comparison rules), auth, ingest (NTRS + PDF)
 frontend/                single-page app, no build step: index.html, js/, css/, assets/
@@ -115,3 +113,25 @@ run.py / wsgi.py         CLI and production entry point
 ## Documentation
 
 Start with [`CTRL_SPACE_FINAL_REPORT.md`](CTRL_SPACE_FINAL_REPORT.md). Then see [`docs/`](docs/): `PRIORITIZATION.md`, `MODEL_EVALUATION.md`, `SCREENS.md` (screen inventory, routes, journeys), `ARCHITECTURE.md`, `API.md`, `DATA_SOURCES.md`, `SECURITY.md`, `TESTING.md`, `DEPLOYMENT.md`, `USER_GUIDE.md`, `DEMO_SCRIPT.md`, `SETUP_REPORT.md` (stack/environment/API/cost audit), `JUDGING_CRITERIA.md` (NASA Space Apps scoring self-assessment), `QA_VERIFICATION_REPORT.md` (full audit: live persistence test, injection probes, device sweep, real vs. blocked test counts), `docs/qa/` (formal test-case documentation: feature inventory, test plan, 175 traced test cases, bug report, regression/mobile/AI reports, final dashboard, UI dimensions/responsive/visual-regression audit), and `docs/phases/` for all 14 phase reports.
+
+## Security note
+
+**Demo accounts.** "Explore demo" (mobile app) creates a private temporary account for each visitor.
+It has no password, other visitors cannot see its data or posts, and it is deleted with its data after
+24 hours (a timer removes it within about 10 minutes while the server runs, otherwise at the next start). The older shared demo account
+can no longer be used.
+
+Demo accounts are on in local development. Everywhere else, including `wsgi.py`, they are off unless
+`CTRLSPACE_SEED_DEMO=true`.
+The limits are per network address, so people on one network share them. Behind a reverse proxy set
+`CTRLSPACE_TRUSTED_PROXIES` as described in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+## Testing and limitations
+
+128 of 128 backend tests passed locally. Browser tests: desktop 19/19, Arabic 5/5, installable app 9/9,
+mobile 20/21. The failing mobile check expects 4 search results; the sample data in this repository
+gives 2 (with that number changed in a temporary copy it passes 21/21). The app has not had a full
+security review and these tests do not show that it is ready for public deployment.
+
+The reverse-proxy setting was tested on Windows over plain HTTP with Waitress 3.0.2 behind Apache 2.4.58.
+Nginx, Caddy, Gunicorn and HTTPS have not been tested.

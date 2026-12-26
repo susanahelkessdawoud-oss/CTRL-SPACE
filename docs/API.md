@@ -38,6 +38,7 @@ curl -s localhost:8000/api/ask -H 'Content-Type: application/json' \
 |---|---|---|
 | POST | `/auth/register` `{name,email,password}` | password ≥ 10 chars with a capital and a digit; 409 if email exists |
 | POST | `/auth/login` `{email,password}` | 401 `invalid_credentials` (same message for unknown email) |
+| POST | `/auth/demo` `{}` | private temporary account for this visitor (24 h); 404 when demos are off (production without `CTRLSPACE_SEED_DEMO=true`), 429/503 when limited |
 | POST | `/auth/logout` | revokes the session server-side |
 | GET | `/auth/me` | `{"user": null}` when signed out |
 | GET/POST | `/collections` | list / create `{name}` (max 50) |

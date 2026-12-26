@@ -17,15 +17,12 @@ export function vWelcome() {
 
 /* ---------- 03 Authentication ---------- */
 const field = (name, label, type = 'text', extra = '') => `<label class="fld"><span>${label}</span><span class="inwrap"><input name="${name}" type="${type}" ${extra} required>${type === 'password' ? `<button type="button" class="eye" data-act="togglepw" aria-label="Show password" aria-pressed="false">${ic('search', 18)}</button>` : ''}</span><em class="ferr" data-for="${name}"></em></label>`;
-const DEMO_EMAIL = 'demo.student@ctrlspace.local', DEMO_PASSWORD = 'Demo@12345';
 export function vLogin() {
   return `<section class="auth">${backbar(R.home)}<div class="brandmark">${ic('spark', 30)}</div><h1 class="t">Welcome back</h1><p class="sub">Sign in to sync your research across devices.</p>
     <form data-form="login" novalidate><p class="formerr" role="alert"></p>${field('email', 'Email', 'email', 'autocomplete="email" maxlength="254"')}${field('password', 'Password', 'password', 'autocomplete="current-password" maxlength="200"')}
     <a class="link right" href="${R.forgot}">Forgot password?</a><button class="btn primary block">Sign in</button></form>
     <p class="center sub">New here? <a href="${R.register}">Create an account</a></p>
-    <section class="panel demo-cta"><h3>${ic('play', 18)} Try the demo</h3><p class="small">For judges and visitors: explore CTRL+SPACE immediately with a preconfigured student account.</p>
-      <div class="demo-creds"><span>${esc(DEMO_EMAIL)}</span><button type="button" class="iconbtn sm" data-act="copydemo" data-v="${esc(DEMO_EMAIL)}" aria-label="Copy demo email">${ic('doc', 16)}</button></div>
-      <div class="demo-creds"><span>${esc(DEMO_PASSWORD)}</span><button type="button" class="iconbtn sm" data-act="copydemo" data-v="${esc(DEMO_PASSWORD)}" aria-label="Copy demo password">${ic('doc', 16)}</button></div>
+    <section class="panel demo-cta"><h3>${ic('play', 18)} Try the demo</h3><p class="small">For judges and visitors: explore CTRL+SPACE with your own temporary student account. It is removed after 24 hours.</p>
       <button class="btn ghost block" data-act="exploredemo">${ic('play', 16)} Explore demo</button></section></section>`;
 }
 export const CATEGORIES = [

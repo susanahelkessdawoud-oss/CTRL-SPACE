@@ -85,6 +85,7 @@ export const api = {
   brief: (question, experiment_ids) => request('/brief', {method: 'POST', body: {...(question ? {question} : {}), ...(experiment_ids ? {experiment_ids} : {})}, timeout: 90000}),
   preflight: () => request('/demo/preflight'),
   myProfile: () => request('/me'),
+  demoLogin: () => request('/auth/demo', {method: 'POST', body: {}}),
   updateProfile: body => request('/me', {method: 'PATCH', body}),
   changePassword: (current_password, new_password) => request('/me/password', {method: 'POST', body: {current_password, new_password}}),
   deleteAccount: password => request('/me', {method: 'DELETE', body: {password}}),

@@ -187,11 +187,11 @@ with sync_playwright() as p:
     def demo_login():
         open_(pg, '/app/profile'); pg.click('button[data-act=logout]'); ready(pg)
         open_(pg, '/app/login')
-        expect(pg.locator('.demo-creds')).to_have_count(2)
+        expect(pg.locator('.demo-creds')).to_have_count(0)
         pg.click('[data-act=exploredemo]'); pg.wait_for_url(B + '/app'); ready(pg)
         open_(pg, '/app/profile')
         expect(pg.locator('.profilehead')).to_contain_text('Demo'); expect(pg.locator('.profilehead')).to_contain_text('Student')
-    ok('Demo access: visible credentials, Explore Demo signs in for real, profile shows Student + Demo badge', demo_login, pg)
+    ok('Demo access: no shared credentials, Explore Demo creates a private account, profile shows Student + Demo badge', demo_login, pg)
 
     def logout():
         open_(pg, '/app/profile'); pg.click('button[data-act=logout]'); ready(pg); expect(pg.locator('.cta-card')).to_be_visible()

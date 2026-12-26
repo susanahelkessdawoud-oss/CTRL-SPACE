@@ -10,4 +10,6 @@ from run import load_dotenv  # noqa: E402
 load_dotenv(os.path.join(ROOT, '.env'))
 from ctrlspace import create_app  # noqa: E402
 
-app = create_app()
+# This is the deployment entry point: demo accounts stay off unless explicitly switched on,
+# even if CTRLSPACE_ENV was forgotten.
+app = create_app({'DEMO_ENABLED': os.environ.get('CTRLSPACE_SEED_DEMO') == 'true'})

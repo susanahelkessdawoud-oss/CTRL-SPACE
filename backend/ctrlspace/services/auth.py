@@ -8,6 +8,8 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+from . import demo
+
 ITER = 310_000
 EMAIL = re.compile(r'^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$')
 
@@ -29,8 +31,6 @@ def check_password(pw: str, stored: str) -> bool:
 
 DUMMY = hash_password('timing-equaliser-not-a-real-password')
 CATEGORIES = ('astronaut', 'student', 'researcher', 'educator', 'other')
-DEMO_EMAIL = 'demo.student@ctrlspace.local'
-DEMO_PASSWORD = 'Demo@12345'
 
 
 def validate_signup(email, name, pw, category=None):
@@ -48,18 +48,6 @@ def validate_signup(email, name, pw, category=None):
     return errors
 
 
-def ensure_demo_account(con):
-    """Idempotent: creates the public NASA Space Apps demo account once. Never overwrites an existing
-    account (including if a real user already registered that email), never runs in production unless
-    explicitly opted in (see create_app)."""
-    if con.execute('SELECT 1 FROM users WHERE email=?', (DEMO_EMAIL,)).fetchone():
-        return
-    con.execute('INSERT INTO users (email,name,pw_hash,role,created_at,category,is_demo) VALUES (?,?,?,?,?,?,1)',
-                (DEMO_EMAIL, 'Demo Student', hash_password(DEMO_PASSWORD), 'user',
-                 datetime.now(timezone.utc).replace(microsecond=0).isoformat(), 'student'))
-    con.commit()
-
-
 def tok_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -72,12 +60,14 @@ def create_session(con, user_id: int, hours: int) -> str:
     return token
 
 
-def user_for_token(con, token):
+def user_for_token(con, token, demo_enabled=False):
     if not token or len(token) > 100:
         return None
-    r = con.execute('SELECT u.id,u.email,u.name,u.role,u.category,u.is_demo,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.disabled=0',
+    r = con.execute('SELECT u.id,u.email,u.name,u.role,u.category,u.is_demo,u.created_at,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND u.disabled=0',
                     (tok_hash(token),)).fetchone()
     if not r or r['expires_at'] < datetime.now(timezone.utc).isoformat():
+        return None
+    if not demo.may_sign_in(r, demo_enabled):
         return None
     return {'id': r['id'], 'email': r['email'], 'name': r['name'], 'role': r['role'], 'category': r['category'], 'is_demo': bool(r['is_demo'])}
 

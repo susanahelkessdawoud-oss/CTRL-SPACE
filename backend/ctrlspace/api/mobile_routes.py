@@ -11,9 +11,9 @@ from datetime import datetime, timedelta, timezone
 
 from flask import current_app, g, jsonify, make_response, request
 
-from . import admin_required, body, current_user, err, int_arg, login_required
+from . import admin_required, body, current_user, err, int_arg, ip, login_required, rate_key
 from ..db import audit, notify, now
-from ..services import assistant, auth
+from ..services import assistant, auth, demo
 from ..services import experiments as exps
 from ..services.search import tokens
 
@@ -64,7 +64,7 @@ def register_mobile(app):
     # ---------------- AI conversations
     @app.post('/api/assistant/ask')
     def assistant_ask():
-        if not auth.LIMITER.allow(f'ask:{request.remote_addr}', 20, 300):
+        if not auth.LIMITER.allow(f'ask:{rate_key()}', 20, 300):
             err(429, 'rate_limited', 'Too many questions. Wait a few minutes and try again.')
         d = body()
         q, cid, rid = d.get('question'), d.get('conversation_id'), d.get('report_id')
@@ -196,7 +196,7 @@ def register_mobile(app):
     # ---------------- client error monitoring (first-party; no third-party service required)
     @app.post('/api/client-errors')
     def client_error():
-        if not auth.LIMITER.allow(f'cerr:{request.remote_addr}', 30, 600):
+        if not auth.LIMITER.allow(f'cerr:{ip()}', 30, 600):
             return jsonify(ok=True)                                   # silently drop floods
         d = body()
         msg = str(d.get('message') or '')[:500]
@@ -238,11 +238,11 @@ def register_mobile(app):
     # ---------------- password reset (no email service: admin-issued one-time links)
     @app.post('/api/auth/forgot')
     def forgot():
-        if not auth.LIMITER.allow(f'forgot:{request.remote_addr}', 5, 3600):
+        if not auth.LIMITER.allow(f'forgot:{ip()}', 5, 3600):
             err(429, 'rate_limited', 'Too many requests. Try again later.')
         email = str(body().get('email') or '').strip().lower()[:254]
-        u = g.db.execute('SELECT id FROM users WHERE email=?', (email,)).fetchone()
-        if u:
+        u = g.db.execute('SELECT id, is_demo FROM users WHERE email=?', (email,)).fetchone()
+        if u and not u['is_demo']:   # same response either way; the demo password is not resettable
             for a in g.db.execute("SELECT id FROM users WHERE role='admin' AND disabled=0"):
                 notify(g.db, a['id'], 'system', 'Password reset requested', f'For {email}. Issue a one-time reset link in Admin → Users if the request is genuine.', '/admin')
             g.db.commit()
@@ -251,9 +251,11 @@ def register_mobile(app):
     @app.post('/api/admin/users/<int:uid>/reset-link')
     @admin_required
     def reset_link(uid):
-        u = g.db.execute('SELECT email FROM users WHERE id=?', (uid,)).fetchone()
+        u = g.db.execute('SELECT email, is_demo FROM users WHERE id=?', (uid,)).fetchone()
         if not u:
             err(404, 'not_found', 'User not found.')
+        if u['is_demo']:
+            err(403, 'demo_read_only', 'Demo account passwords cannot be reset.')
         token = secrets.token_urlsafe(32)
         exp = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
         g.db.execute('DELETE FROM password_resets WHERE user_id=?', (uid,))
@@ -269,7 +271,9 @@ def register_mobile(app):
         r = g.db.execute('SELECT * FROM password_resets WHERE token_hash=?', (hashlib.sha256(tok.encode()).hexdigest(),)).fetchone()
         if not r or r['used_at'] or r['expires_at'] < datetime.now(timezone.utc).isoformat():
             err(400, 'invalid_token', 'This reset link is invalid or has expired. Ask an administrator for a new one.')
-        u = g.db.execute('SELECT email, name FROM users WHERE id=?', (r['user_id'],)).fetchone()
+        u = g.db.execute('SELECT email, name, is_demo FROM users WHERE id=?', (r['user_id'],)).fetchone()
+        if u['is_demo']:   # covers links issued before this restriction
+            err(403, 'demo_read_only', 'Demo account passwords cannot be reset.')
         errors = auth.validate_signup(u['email'], u['name'], pw)
         if errors:
             err(422, 'validation_error', errors['password'], {'password': errors['password']})
@@ -388,7 +392,10 @@ def register_mobile(app):
     @app.get('/api/users/<int:uid>')
     def public_profile(uid):
         u = g.db.execute('SELECT id,name,role,created_at,disabled FROM users WHERE id=?', (uid,)).fetchone()
-        if not u or u['disabled']:
+        owner = g.db.execute('SELECT email, role, is_demo FROM users WHERE id=?', (uid,)).fetchone()
+        me = current_user()
+        private = owner and (owner['email'].lower() == demo.LEGACY_EMAIL or demo.is_temp(owner['email'], owner['role'], owner['is_demo']))
+        if not u or u['disabled'] or (private and not (me and me['id'] == uid)):
             err(404, 'not_found', 'User not found.')
         q = lambda s: g.db.execute(s, (uid,)).fetchone()[0]
         posts = [dict(r) for r in g.db.execute("SELECT id,title,room_id,created_at FROM posts WHERE user_id=? AND parent_id IS NULL AND status='visible' ORDER BY id DESC LIMIT 10", (uid,))]

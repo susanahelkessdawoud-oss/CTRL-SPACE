@@ -4,7 +4,7 @@ import re
 
 from flask import current_app, g, jsonify, make_response, request
 
-from . import admin_required, body, current_user, err
+from . import admin_required, body, current_user, err, rate_key
 from ..db import audit, now
 from ..services import assistant, auth
 from ..services import experiments as exps
@@ -67,7 +67,7 @@ def register_intelligence(app):
 
     @app.post('/api/brief')
     def brief():
-        if not auth.LIMITER.allow(f'brief:{request.remote_addr}', 10, 300):
+        if not auth.LIMITER.allow(f'brief:{rate_key()}', 10, 300):
             err(429, 'rate_limited', 'Too many briefs. Wait a few minutes.')
         d = body()
         q, ids = d.get('question'), d.get('experiment_ids')

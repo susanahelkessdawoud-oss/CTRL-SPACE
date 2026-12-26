@@ -2,13 +2,15 @@
 import os
 import secrets
 import threading
+import time
 import uuid
 
 from flask import Flask, g, jsonify, request, send_from_directory
 
 from . import db as dbm
 from .services.assistant import make_provider
-from .services.auth import LIMITER, ensure_demo_account
+from .services import demo, proxy
+from .services.auth import LIMITER
 from .services.search import INDEX
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -33,8 +35,13 @@ def load_config(overrides=None):
         'AI_MAX_TOKENS': int(e('CTRLSPACE_AI_MAX_TOKENS', '1200')),
         'NTRS_BASE': e('CTRLSPACE_NTRS_BASE', 'https://ntrs.nasa.gov/api'),
         'MAX_CONTENT_LENGTH': 64 * 1024,
+        'TRUSTED_PROXIES': e('CTRLSPACE_TRUSTED_PROXIES', ''),
     }
     cfg.update(overrides or {})
+    # Temporary demo accounts: on in local development; anywhere else (including a mistyped
+    # CTRLSPACE_ENV) only with an explicit opt-in. wsgi.py requires the opt-in in every case.
+    cfg.setdefault('DEMO_ENABLED', cfg['ENV'] == 'development' or e('CTRLSPACE_SEED_DEMO') == 'true')
+    cfg.setdefault('DEMO_PURGE_SECONDS', 600)
     if cfg['AI_PROVIDER'] not in ('none', 'anthropic', 'openai', 'ollama'):
         raise RuntimeError('CTRLSPACE_AI_PROVIDER must be none, anthropic, openai or ollama')
     if cfg['ENV'] == 'production' and not cfg['COOKIE_SECURE']:
@@ -53,6 +60,10 @@ def create_app(overrides=None, provider=None, ntrs_client=None):
     app = Flask(__name__, static_folder=None)
     app.config.update(cfg)
     app.config['MAX_CONTENT_LENGTH'] = cfg['MAX_CONTENT_LENGTH']
+    trusted = proxy.parse_trusted(cfg['TRUSTED_PROXIES'])
+    app.wsgi_app = proxy.TrustedProxy(app.wsgi_app, trusted)
+    if trusted:
+        proxy.log.warning('Trusting X-Forwarded-For from: %s', ', '.join(map(str, trusted)))
     con = dbm.connect(cfg['DATABASE'])
     dbm.init_db(con)
     app.extensions['db'] = con
@@ -61,9 +72,10 @@ def create_app(overrides=None, provider=None, ntrs_client=None):
     app.extensions['ntrs'] = ntrs_client
     app.extensions['media_opener'] = (overrides or {}).get('MEDIA_OPENER')
     app.extensions['psi_opener'] = (overrides or {}).get('PSI_OPENER')
-    # Demo account: never in the test harness (:memory: DB), never in production unless explicitly opted in.
-    if cfg['DATABASE'] != ':memory:' and (cfg['ENV'] != 'production' or os.environ.get('CTRLSPACE_SEED_DEMO') == 'true'):
-        ensure_demo_account(con)
+    demo.purge(con)
+    app.extensions['demo_purged_at'] = time.monotonic()
+    if cfg['DATABASE'] != ':memory:':
+        app.extensions['demo_cleaner'] = demo.start_cleaner(con, app.extensions['db_lock'], cfg['DEMO_PURGE_SECONDS'])
     if os.path.exists(cfg['CORPUS']):
         if not con.execute('SELECT 1 FROM reports LIMIT 1').fetchone():
             dbm.seed(con, cfg['CORPUS'])
@@ -78,6 +90,9 @@ def create_app(overrides=None, provider=None, ntrs_client=None):
         g.db = con
         g.lock = app.extensions['db_lock']
         g.lock.acquire()
+        if time.monotonic() - app.extensions['demo_purged_at'] > 600:    # expired demo accounts
+            app.extensions['demo_purged_at'] = time.monotonic()
+            demo.purge(con)
 
     @app.teardown_request
     def _done(_exc):

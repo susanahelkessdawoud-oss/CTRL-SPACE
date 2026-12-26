@@ -158,7 +158,7 @@ document.addEventListener('click', async e => {
       case 'logout': navigator.serviceWorker?.controller?.postMessage('clear-data'); await api.logout(); S.user = null; S.msgs = []; S.conv = null; S.unread = 0; updateBadge(); toast('Signed out'); go(R.home); break;
       case 'lang': setLang(d.l); break;
       case 'copydemo': await navigator.clipboard?.writeText(d.v); toast('Copied'); break;
-      case 'exploredemo': b.disabled = true; try { const r = await api.login('demo.student@ctrlspace.local', 'Demo@12345'); S.user = r.user; await loadUser(); toast('Signed in to the demo account'); go(R.home, true); } catch (e) { b.disabled = false; toast(e instanceof ApiError ? e.message : 'Demo sign-in failed.'); } break;
+      case 'exploredemo': b.disabled = true; try { const r = await api.demoLogin(); S.user = r.user; await loadUser(); toast('Your private demo is ready'); go(R.home, true); } catch (e) { b.disabled = false; toast(e instanceof ApiError ? e.message : 'Demo sign-in failed.'); } break;
       case 'stopgen': S.ctl?.abort(); break;
       case 'saveans': if (!S.user) { toast('Sign in first.'); go(R.login); break; } await api.saveAnswer(Number(d.mid)); toast('Saved to My Research'); break;
       case 'unsaveans': await api.unsaveAnswer(Number(d.mid)); toast('Removed'); render(); break;
@@ -182,7 +182,7 @@ document.addEventListener('change', async e => {
     if (a === 'cmp') { S.cmp = t.checked ? [...new Set([...S.cmp, t.dataset.id])].slice(0, 4) : S.cmp.filter(x => x !== t.dataset.id); saveCmp(); render(); }
     if (a === 'history') { await api.updateProfile({prefs: {history: t.checked}}); toast(t.checked ? 'History on' : 'History off and deleted'); }
     if (a?.startsWith('n-')) { const n = {...(S.prefs.notify || {}), [a.slice(2)]: t.checked}; await api.updateProfile({prefs: {notify: n}}); S.prefs.notify = n; toast('Notification preference saved'); }
-  } catch (err) { toast(err.message); }
+  } catch (err) { if (a === 'history' || a?.startsWith('n-')) t.checked = !t.checked; toast(err.message); }
 });
 const fe = (f, err) => { const x = f.querySelector('.formerr'); if (x) x.textContent = err.message; for (const [k, m] of Object.entries(err.details || {})) { const s = f.querySelector(`[data-for="${k}"]`); if (s) s.textContent = typeof m === 'string' && m.length > 9 ? m : 'Check this field.'; } };
 document.addEventListener('submit', async e => {
@@ -218,7 +218,7 @@ document.addEventListener('submit', async e => {
     if (k === 'profile' || k === 'editprofile') { const p = await api.updateProfile({name: v.name, ...(k === 'editprofile' ? {bio: v.bio || '', institution: v.institution || '', category: v.category || '', interests: (v.interests || '').split(',').map(x => x.trim()).filter(Boolean).slice(0, 8)} : {})}); S.user = {...S.user, name: p.user.name}; toast('Profile saved'); if (k === 'editprofile') go(R.profile); }
     if (k === 'password') { await api.changePassword(v.current_password, v.new_password); f.reset(); toast('Password changed'); }
     if (k === 'analysis') { S.analysis = {kind: 'question', id: null, title: v.q}; render(); }
-  } catch (err) { if (f.querySelector('.formerr')) fe(f, err); else toast(err instanceof ApiError ? err.message : 'That didn’t work.'); }
+  } catch (err) { if (err.code === 'demo_read_only') { f.reset(); toast(err.message); } if (f.querySelector('.formerr')) fe(f, err); else toast(err instanceof ApiError ? err.message : 'That didn’t work.'); }
   finally { if (btn && document.body.contains(btn)) btn.disabled = false; }
 });
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet' || e.target.closest('[data-close]')) closeSheet(); });

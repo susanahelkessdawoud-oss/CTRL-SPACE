@@ -46,7 +46,8 @@ const A = {
   'Explore experiments': 'استكشف التجارب', 'Compare ISS and spacecraft fire experiments side by side, with honest warnings about what differs.': 'قارن تجارب النار على محطة الفضاء الدولية والمركبات الفضائية جنباً إلى جنب، مع تنبيهات صريحة لما يختلف بينها.',
   // auth
   'Welcome back': 'مرحباً بعودتك', 'Sign in to sync your research across devices.': 'سجّل الدخول لمزامنة أبحاثك بين أجهزتك.', 'Email': 'البريد الإلكتروني', 'Password': 'كلمة المرور',
-  'Try the demo': 'جرّب العرض التجريبي', 'For judges and visitors: explore CTRL+SPACE immediately with a preconfigured student account.': 'للحكام والزوار: استكشف CTRL+SPACE فوراً باستخدام حساب طالب معدّ مسبقاً.',
+  'Try the demo': 'جرّب العرض التجريبي', 'For judges and visitors: explore CTRL+SPACE with your own temporary student account. It is removed after 24 hours.': 'للحكام والزوار: استكشف CTRL+SPACE بحساب طالب مؤقت خاص بك. يُحذف بعد 24 ساعة.',
+  'Your private demo is ready': 'حسابك التجريبي الخاص جاهز',
   'Explore demo': 'استكشف العرض التجريبي', 'Demo': 'تجريبي', 'I am a…': 'أنا…', 'Astronaut': 'رائد فضاء', 'Student': 'طالب', 'Researcher': 'باحث', 'Educator / Teacher': 'معلّم / مدرّس', 'Other': 'أخرى',
   'For flight crew and astronaut candidates researching spacecraft fire safety.': 'لأفراد الطاقم ومرشحي رواد الفضاء الباحثين في سلامة المركبات الفضائية من الحرائق.',
   'For university and school students exploring scientific research.': 'لطلاب الجامعات والمدارس المهتمين باستكشاف الأبحاث العلمية.',

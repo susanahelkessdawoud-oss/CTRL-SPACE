@@ -10,8 +10,9 @@ from werkzeug.exceptions import HTTPException
 
 from .. import ROOT, VERSION
 from ..db import audit, now
-from ..services import assistant, auth, experiments as exps, ingest as ing
+from ..services import assistant, auth, experiments as exps, ingest as ing, demo
 from ..services.search import INDEX
+from ..services.proxy import limit_key
 
 PUBLIC_REPORT_COLS = ('id,title,doc_type,published,report_number,program,center,authors,rights,source_url,pdf_url,'
                       'loc_kind,status,provider,retrieved_at')
@@ -50,7 +51,7 @@ def int_arg(name, default, lo, hi):
 
 def current_user():
     if 'user' not in g:
-        g.user = auth.user_for_token(g.db, request.cookies.get(COOKIE))
+        g.user = auth.user_for_token(g.db, request.cookies.get(COOKIE), current_app.config['DEMO_ENABLED'])
     return g.user
 
 
@@ -75,8 +76,14 @@ def admin_required(fn):
     return w
 
 
+def rate_key():
+    """Demo visitors are limited one by one, so they cannot use up each other's allowance."""
+    u = current_user()
+    return f'demo-user:{u["id"]}' if u and u['is_demo'] else ip()
+
+
 def ip():
-    return request.remote_addr or 'unknown'
+    return limit_key(request.remote_addr)
 
 
 def page(items, total, limit, offset):
@@ -167,7 +174,7 @@ def register(app):
                           evidence_grounded_answers=statuses['answered'] + statuses['evidence_only'],
                           insufficient_evidence_answers=statuses['insufficient_evidence'],
                           active_sessions=c.execute('SELECT COUNT(*) FROM sessions WHERE expires_at > ?', (now(),)).fetchone()[0],
-                          registered_users=q('SELECT COUNT(*) FROM users')),
+                          registered_users=q('SELECT COUNT(*) FROM users WHERE is_demo=0')),
             validation=validation,
             disclaimer='“Questions processed” and “evidence-grounded answers” are lifetime counts for this running instance, not a controlled user study. '
                        'No efficiency comparison against manual research has been run; that would require real test subjects.',
@@ -278,7 +285,7 @@ def register(app):
 
     @app.post('/api/ask')
     def ask():
-        if not auth.LIMITER.allow(f'ask:{ip()}', 20, 300):
+        if not auth.LIMITER.allow(f'ask:{rate_key()}', 20, 300):
             err(429, 'rate_limited', 'Too many questions. Wait a few minutes and try again.')
         d = body()
         q = d.get('question')
@@ -336,6 +343,8 @@ def register(app):
         email, name, pw, category = d.get('email'), d.get('name'), d.get('password'), d.get('category') or None
         institution = (d.get('institution') or '').strip()[:120] or None
         errors = auth.validate_signup(email, name, pw, category)
+        if 'email' not in errors and demo.is_reserved(email):
+            errors['email'] = 'This address is reserved.'
         if errors:
             err(422, 'validation_error', 'Please correct the highlighted fields.', errors)
         try:
@@ -353,11 +362,12 @@ def register(app):
     def login():
         d = body()
         email = str(d.get('email') or '').strip().lower()[:254]
+        u = g.db.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
         if not auth.LIMITER.allow(f'login:{ip()}', 10, 300) or not auth.LIMITER.allow(f'login:{email}', 5, 300):
             err(429, 'rate_limited', 'Too many sign-in attempts. Wait 5 minutes.')
-        u = g.db.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
         ok = auth.check_password(str(d.get('password') or ''), u['pw_hash'] if u else auth.DUMMY)
-        if not (u and ok):
+        # Demo accounts have no password sign-in; the old shared one answers like a wrong password.
+        if not (u and ok) or u['is_demo'] or demo.is_reserved(u['email']):
             err(401, 'invalid_credentials', 'Email or password is incorrect.')
         if u['disabled']:
             err(403, 'account_disabled', 'This account has been disabled by an administrator.')
@@ -367,6 +377,24 @@ def register(app):
         return set_cookie(make_response(jsonify(user={'id': u['id'], 'email': u['email'], 'name': u['name'], 'role': u['role'],
                                                        'category': u['category'] if 'category' in u.keys() else None,
                                                        'is_demo': bool(u['is_demo']) if 'is_demo' in u.keys() else False})), token)
+
+    @app.post('/api/auth/demo')
+    def demo_login():
+        if not current_app.config['DEMO_ENABLED']:
+            err(404, 'demo_disabled', 'The demo is not available on this server.')
+        body()
+        me = current_user()
+        if not (me and me['is_demo']):      # a visitor who already has a demo account keeps it
+            demo.purge(g.db)
+            if not auth.LIMITER.allow(f'demo:{ip()}', 20, 3600):
+                err(429, 'rate_limited', 'Too many demo sessions from this address. Try again later.')
+            uid = demo.create(g.db)
+            if uid is None:
+                err(503, 'demo_full', 'The demo is busy right now. Try again later.')
+            token = auth.create_session(g.db, uid, min(current_app.config['SESSION_HOURS'], demo.TTL_HOURS))
+            r = g.db.execute('SELECT id,email,name,role,category FROM users WHERE id=?', (uid,)).fetchone()
+            return set_cookie(make_response(jsonify(user={**dict(r), 'is_demo': True})), token)
+        return jsonify(user=me)
 
     @app.post('/api/auth/logout')
     def logout():
@@ -523,7 +551,7 @@ def register(app):
     @admin_required
     def admin_overview():
         q = lambda s: g.db.execute(s).fetchone()[0]
-        return jsonify(users=q('SELECT COUNT(*) FROM users'), admins=q('SELECT COUNT(*) FROM users WHERE role=\'admin\''),
+        return jsonify(users=q('SELECT COUNT(*) FROM users WHERE is_demo=0'), admins=q('SELECT COUNT(*) FROM users WHERE role=\'admin\''),
                        reports={s: q(f'SELECT COUNT(*) FROM reports WHERE status=\'{s}\'') for s in ('approved', 'pending', 'rejected')},
                        passages_verified=q('SELECT COUNT(*) FROM passages WHERE verified=1'),
                        passages_pending=q('SELECT COUNT(*) FROM passages WHERE verified=0'),
@@ -623,5 +651,5 @@ def register(app):
     @app.get('/api/admin/users')
     @admin_required
     def users():
-        rows = g.db.execute('SELECT id,email,name,role,disabled,created_at FROM users ORDER BY id').fetchall()
+        rows = g.db.execute('SELECT id,email,name,role,disabled,created_at FROM users WHERE is_demo=0 ORDER BY id').fetchall()
         return jsonify(items=[dict(r) for r in rows])

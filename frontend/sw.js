@@ -1,6 +1,6 @@
 /* CTRL+SPACE service worker: installable app shell + offline reading of public research data.
    Never caches personal or admin data, never caches POST requests. */
-const VERSION = 'ctrlspace-v5.10.0';
+const VERSION = 'ctrlspace-v5.10.2';
 const SHELL = ['/', '/index.html', '/css/app.css', '/js/app.js', '/js/api.js', '/js/ui.js', '/js/views-research.js', '/js/views-platform.js',
   '/js/views-extra.js', '/app', '/app/index.html', '/app/app.css', '/app/js/main.js', '/app/js/core.js', '/app/js/screens-a.js', '/app/js/screens-b.js', '/app/js/screens-c.js', '/app/js/screens-d.js', '/app/js/screens-e.js', '/app/js/i18n.js', '/assets/hero.jpg', '/assets/icon-192.png', '/assets/icon-512.png', '/assets/icon-maskable-512.png', '/manifest.webmanifest'];
 const PUBLIC_API = /^\/api\/(stats|reports|experiments|lessons|search|gaps|rooms|media|psi|impact|challenges|community)(\/|\?|$)/;

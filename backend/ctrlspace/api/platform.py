@@ -9,7 +9,7 @@ from flask import current_app, g, jsonify, make_response, request
 
 from . import COOKIE, admin_required, body, current_user, err, int_arg, ip, login_required, page
 from ..db import audit, now
-from ..services import auth
+from ..services import auth, demo
 from ..services import experiments as exps
 
 THEMES = ('system', 'light', 'dark')
@@ -53,6 +53,17 @@ def ref_title(kind, rid):
     else:
         return None
     return r[0] if r else None
+
+
+def viewer():
+    u = current_user()
+    return u['id'] if u else 0
+
+
+def visible(column='user_id'):
+    """Which community posts the current viewer may see (one parameter: viewer())."""
+    me = current_user()
+    return demo.visible_posts(column, bool(me and me['is_demo']))
 
 
 def register_platform(app):
@@ -140,6 +151,8 @@ def register_platform(app):
     @app.post('/api/me/password')
     @login_required
     def me_password():
+        if current_user()['is_demo']:
+            err(403, 'demo_read_only', 'Demo accounts are temporary: they have no password and are removed automatically.')
         d = body()
         u = current_user()
         if not auth.LIMITER.allow(f'pw:{u["id"]}', 5, 900):
@@ -159,6 +172,8 @@ def register_platform(app):
     @app.delete('/api/me')
     @login_required
     def me_delete():
+        if current_user()['is_demo']:
+            err(403, 'demo_read_only', 'Demo accounts are temporary: they have no password and are removed automatically.')
         u = current_user()
         if not auth.check_password(str(body().get('password') or ''), g.db.execute('SELECT pw_hash FROM users WHERE id=?', (u['id'],)).fetchone()[0]):
             err(422, 'validation_error', 'Password is incorrect.', {'password': 'incorrect'})
@@ -302,6 +317,10 @@ def register_platform(app):
         return jsonify(score=score, total=len(qs), passed=passed, pass_score=r['pass_score'], results=results), 201
 
     # ---------------- community
+    def find_post(pid, extra=''):
+        """The post, unless it is missing or belongs to another demo visitor. `extra` is a fixed SQL string."""
+        return g.db.execute(f'SELECT * FROM posts WHERE id=? AND {visible()}{extra}', (pid, viewer())).fetchone()
+
     def post_out(p, me):
         reported = bool(me and g.db.execute('SELECT 1 FROM post_reports WHERE post_id=? AND user_id=?', (p['id'], me['id'])).fetchone())
         hidden = p['status'] != 'visible'
@@ -310,12 +329,12 @@ def register_platform(app):
                 'status': p['status'], 'author': name_of(p['user_id']), 'mine': bool(me and me['id'] == p['user_id']),
                 'ref': ({'kind': p['ref_kind'], 'id': p['ref_id'], 'title': ref_title(p['ref_kind'], p['ref_id'])} if p['ref_kind'] and not hidden else None),
                 'created_at': p['created_at'], 'edited_at': p['edited_at'], 'reported_by_me': reported,
-                'replies': g.db.execute("SELECT COUNT(*) FROM posts WHERE parent_id=? AND status='visible'", (p['id'],)).fetchone()[0]}
+                'replies': g.db.execute(f"SELECT COUNT(*) FROM posts WHERE parent_id=? AND status='visible' AND {visible()}", (p['id'], me['id'] if me else 0)).fetchone()[0]}
 
     @app.get('/api/rooms')
     def rooms():
-        rows = g.db.execute("SELECT r.*, (SELECT COUNT(*) FROM posts p WHERE p.room_id=r.id AND p.parent_id IS NULL AND p.status='visible') AS threads "
-                            "FROM rooms r ORDER BY position").fetchall()
+        rows = g.db.execute("SELECT r.*, (SELECT COUNT(*) FROM posts p WHERE p.room_id=r.id AND p.parent_id IS NULL AND p.status='visible' "
+                            f"AND {visible('p.user_id')}) AS threads FROM rooms r ORDER BY position", (viewer(),)).fetchall()
         return jsonify(items=[dict(r) for r in rows])
 
     @app.get('/api/rooms/<rid>/posts')
@@ -324,18 +343,18 @@ def register_platform(app):
         if not room:
             err(404, 'not_found', 'Room not found.')
         limit, offset = int_arg('limit', 20, 1, 50), int_arg('offset', 0, 0, 100000)
-        total = g.db.execute("SELECT COUNT(*) FROM posts WHERE room_id=? AND parent_id IS NULL AND status<>'deleted'", (rid,)).fetchone()[0]
-        rows = g.db.execute("SELECT * FROM posts WHERE room_id=? AND parent_id IS NULL AND status<>'deleted' ORDER BY id DESC LIMIT ? OFFSET ?",
-                            (rid, limit, offset)).fetchall()
+        where = f"room_id=? AND parent_id IS NULL AND status<>'deleted' AND {visible()}"
+        total = g.db.execute(f'SELECT COUNT(*) FROM posts WHERE {where}', (rid, viewer())).fetchone()[0]
+        rows = g.db.execute(f'SELECT * FROM posts WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?', (rid, viewer(), limit, offset)).fetchall()
         return jsonify({**page([post_out(p, current_user()) for p in rows], total, limit, offset), 'room': dict(room)})
 
     @app.get('/api/posts/<int:pid>')
     def post_detail(pid):
-        p = g.db.execute('SELECT * FROM posts WHERE id=? AND parent_id IS NULL', (pid,)).fetchone()
+        p = find_post(pid, ' AND parent_id IS NULL')
         if not p:
             err(404, 'not_found', 'Post not found.')
         me = current_user()
-        replies = g.db.execute("SELECT * FROM posts WHERE parent_id=? AND status<>'deleted' ORDER BY id", (pid,)).fetchall()
+        replies = g.db.execute(f"SELECT * FROM posts WHERE parent_id=? AND status<>'deleted' AND {visible()} ORDER BY id", (pid, viewer())).fetchall()
         return jsonify(post=post_out(p, me), replies=[post_out(r, me) for r in replies],
                        room=dict(g.db.execute('SELECT * FROM rooms WHERE id=?', (p['room_id'],)).fetchone()))
 
@@ -368,7 +387,7 @@ def register_platform(app):
     @app.post('/api/posts/<int:pid>/replies')
     @login_required
     def reply(pid):
-        p = g.db.execute("SELECT * FROM posts WHERE id=? AND parent_id IS NULL AND status='visible'", (pid,)).fetchone()
+        p = find_post(pid, " AND parent_id IS NULL AND status='visible'")
         if not p:
             err(404, 'not_found', 'Post not found.')
         if not auth.LIMITER.allow(f'post:{current_user()["id"]}', 10, 600):
@@ -376,7 +395,7 @@ def register_platform(app):
         _, text, kind, ref = validate_post(body(), reply=True)
         cur = g.db.execute('INSERT INTO posts (room_id,user_id,parent_id,body,ref_kind,ref_id,created_at) VALUES (?,?,?,?,?,?,?)',
                            (p['room_id'], current_user()['id'], pid, text, kind, ref, now()))
-        if p['user_id'] != current_user()['id']:
+        if p['user_id'] != current_user()['id'] and not current_user()['is_demo']:   # demo replies are private
             from ..db import notify
             notify(g.db, p['user_id'], 'replies', f"{current_user()['name']} replied to your discussion", (p['title'] or '')[:120], f"/app/community/post/{pid}")
         g.db.commit()
@@ -396,7 +415,9 @@ def register_platform(app):
     @app.post('/api/posts/<int:pid>/report')
     @login_required
     def report_post(pid):
-        p = g.db.execute("SELECT * FROM posts WHERE id=? AND status='visible'", (pid,)).fetchone()
+        if current_user()['is_demo']:     # reports reach real moderators and count against real people
+            err(403, 'demo_read_only', 'Demo accounts cannot report posts.')
+        p = find_post(pid, " AND status='visible'")
         if not p:
             err(404, 'not_found', 'Post not found.')
         if p['user_id'] == current_user()['id']:
@@ -444,7 +465,7 @@ def register_platform(app):
     def manage_user(uid):
         d = body()
         target = g.db.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
-        if not target:
+        if not target or target['is_demo']:     # demo accounts are never promoted or edited
             err(404, 'not_found', 'User not found.')
         me = current_user()
         if uid == me['id']:
@@ -655,8 +676,12 @@ def register_v3(app, post_out, validate_post):
     @app.get('/api/community/recent')
     def community_recent():
         me = current_user()
-        rows = g.db.execute("SELECT * FROM posts WHERE parent_id IS NULL AND status='visible' ORDER BY id DESC LIMIT 6").fetchall()
-        shared = g.db.execute("SELECT * FROM posts WHERE status='visible' AND ref_kind IS NOT NULL ORDER BY id DESC LIMIT 6").fetchall()
+        rows = g.db.execute(f"SELECT * FROM posts WHERE parent_id IS NULL AND status='visible' AND {visible()} ORDER BY id DESC LIMIT 6",
+                            (viewer(),)).fetchall()
+        # a reply is listed only if its thread is visible to this viewer too
+        shared = g.db.execute(f"SELECT * FROM posts WHERE status='visible' AND ref_kind IS NOT NULL AND {visible()} "
+                              f"AND (parent_id IS NULL OR parent_id IN (SELECT id FROM posts WHERE {visible()})) ORDER BY id DESC LIMIT 6",
+                              (viewer(), viewer())).fetchall()
         rooms = {r['id']: r['name'] for r in g.db.execute('SELECT id,name FROM rooms')}
         return jsonify(posts=[post_out(p, me) | {'room_name': rooms.get(p['room_id'])} for p in rows],
                        shared=[{'post_id': p['parent_id'] or p['id'], 'ref': post_out(p, me)['ref'], 'room_name': rooms.get(p['room_id']), 'author': name_of(p['user_id'])} for p in shared])

@@ -3,14 +3,21 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
 import urllib.error
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'backend'))
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 from ctrlspace import create_app  # noqa: E402
-from ctrlspace.services import auth, ingest  # noqa: E402
+from ctrlspace.services import auth, demo, ingest, proxy  # noqa: E402
+from ctrlspace.api import COOKIE as COOKIE_NAME
 from ctrlspace.services.assistant import Provider, ProviderError  # noqa: E402
 from ctrlspace.services.search import INDEX, tokens  # noqa: E402
 
@@ -46,6 +53,583 @@ def make_admin(app, c, email='admin@example.com'):
     signup(c, email, 'Admin')
     app.extensions['db'].execute("UPDATE users SET role='admin' WHERE email=?", (email,))
     app.extensions['db'].commit()
+
+
+class DemoAccounts(unittest.TestCase):
+    """Every demo visitor gets a private temporary account; ordinary accounts must be unaffected."""
+    QUESTION = 'What is the oxygen margin of safety for PMMA rods?'
+    NOTE_REPORT = '20150019858'
+
+    def setUp(self):
+        auth.LIMITER.reset()
+        self.app, self.anon = make()
+        self.db = self.app.extensions['db']
+
+    def client(self, ip='10.0.0.1'):
+        c = self.app.test_client()
+        c.environ_base['REMOTE_ADDR'] = ip
+        return c
+
+    def visitor(self, ip='10.0.0.1'):
+        c = self.client(ip)
+        r = c.post('/api/auth/demo', json={})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        c.uid = r.get_json()['user']['id']
+        return c
+
+    def real(self, email='a@example.com'):
+        c = self.client('10.0.0.9')
+        c.uid = signup(c, email).get_json()['user']['id']
+        return c
+
+    def scalar(self, sql, *args):
+        return self.db.execute(sql, args).fetchone()[0]
+
+    def legacy(self, password='Demo@12345'):
+        """The old shared account exactly as earlier versions created it."""
+        cur = self.db.execute('INSERT INTO users (email,name,pw_hash,role,created_at,is_demo) VALUES (?,?,?,?,?,1)',
+                              (demo.LEGACY_EMAIL, 'Demo Student', auth.hash_password(password), 'user', '2026-01-01T00:00:00+00:00'))
+        self.db.commit()
+        return cur.lastrowid
+
+    def test_new_demo_visitors_do_not_see_the_old_shared_accounts_posts(self):
+        old = self.legacy()
+        real = self.real()
+        add = lambda uid, parent, title: self.db.execute(
+            'INSERT INTO posts (room_id,user_id,parent_id,title,body,ref_kind,ref_id,created_at) VALUES (?,?,?,?,?,?,?,?)',
+            ('saffire', uid, parent, title, title or 'reply', 'report', self.NOTE_REPORT, '2026-01-02T00:00:00+00:00')).lastrowid
+        lonely = add(old, None, 'OLD-lonely')
+        answered = add(old, None, 'OLD-answered')
+        add(real.uid, answered, None)
+        other = add(real.uid, None, 'REAL-thread')
+        add(old, other, None)
+        self.db.commit()
+        dump = lambda: [tuple(r) for t in ('posts', 'users') for r in self.db.execute(f'SELECT * FROM {t} WHERE id<=?', (99 if t == 'posts' else real.uid,))]
+        before = dump()
+        v = self.visitor()
+        for path in ('/api/rooms/saffire/posts', '/api/community/recent'):
+            self.assertNotIn('OLD-', v.get(path).get_data(as_text=True), path)
+            self.assertIn('OLD-lonely', real.get(path).get_data(as_text=True), path)
+            self.assertIn('OLD-lonely', self.client().get(path).get_data(as_text=True), path)   # signed out: unchanged
+        for pid in (lonely, answered):
+            self.assertEqual(v.get(f'/api/posts/{pid}').status_code, 404)
+            self.assertEqual(v.post(f'/api/posts/{pid}/replies', json={'body': 'x'}).status_code, 404)
+            self.assertEqual(real.get(f'/api/posts/{pid}').status_code, 200)
+        self.assertEqual(v.get(f'/api/posts/{other}').get_json()['replies'], [])
+        self.assertEqual(v.get(f'/api/posts/{other}').get_json()['post']['replies'], 0)
+        self.assertEqual(len(real.get(f'/api/posts/{other}').get_json()['replies']), 1)
+        threads = lambda c: {r['id']: r['threads'] for r in c.get('/api/rooms').get_json()['items']}['saffire']
+        self.assertEqual((threads(v), threads(real)), (1, 3))
+        self.assertEqual(dump(), before)
+
+    def test_a_registered_account_with_the_old_address_keeps_its_posts(self):
+        real = self.real()
+        self.db.execute('UPDATE users SET email=? WHERE id=?', (demo.LEGACY_EMAIL, real.uid))
+        self.db.execute("INSERT INTO posts (room_id,user_id,title,body,created_at) VALUES ('saffire',?,'MINE','b','2026-01-02T00:00:00+00:00')", (real.uid,))
+        self.db.commit()
+        self.assertIn('MINE', self.visitor().get('/api/rooms/saffire/posts').get_data(as_text=True))
+
+    def age(self, uid, hours=25):
+        then = (datetime.now(timezone.utc) - timedelta(hours=hours)).replace(microsecond=0).isoformat()
+        self.db.execute('UPDATE users SET created_at=? WHERE id=?', (then, uid))
+        self.db.commit()
+
+    def room(self):
+        return self.anon.get('/api/rooms').get_json()['items'][0]['id']
+
+    def post(self, c, title='Hello there', **extra):
+        r = c.post(f'/api/rooms/{self.room()}/posts', json={'title': title, 'body': 'A body that is long enough', **extra})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        return r.get_json()['id']
+
+    def titles(self, c):
+        return [p['title'] for p in c.get(f'/api/rooms/{self.room()}/posts').get_json()['items']]
+
+    def fill(self, c, tag):
+        """One of every kind of private data."""
+        cid = c.post('/api/collections', json={'name': f'{tag} collection'}).get_json()['id']
+        self.assertLess(c.post(f'/api/collections/{cid}/items', json={'kind': 'report', 'id': self.NOTE_REPORT}).status_code, 300)
+        self.assertEqual(c.put(f'/api/notes/{self.NOTE_REPORT}', json={'text': f'{tag} secret note'}).status_code, 200)
+        eid = c.get('/api/experiments').get_json()['items'][0]['id']
+        self.assertEqual(c.put(f'/api/experiment-notes/{eid}', json={'text': f'{tag} experiment note'}).status_code, 200)
+        self.assertLess(c.post('/api/saved', json={'kind': 'report', 'id': self.NOTE_REPORT}).status_code, 300)
+        self.assertEqual(c.post('/api/assistant/ask', json={'question': self.QUESTION}).status_code, 200)
+        conv = c.get('/api/conversations').get_json()['items'][0]['id']
+        msgs = c.get(f'/api/conversations/{conv}').get_json()['messages']
+        mid = [m['id'] for m in msgs if m['role'] == 'assistant'][0]
+        self.assertLess(c.post(f'/api/answers/{mid}/save', json={}).status_code, 300)
+        return cid, eid, conv, mid
+
+    # ---- isolation
+    def test_each_visitor_gets_a_separate_account_and_keeps_it(self):
+        a, b = self.visitor(), self.visitor()
+        self.assertNotEqual(a.uid, b.uid)
+        self.assertEqual(a.post('/api/auth/demo', json={}).get_json()['user']['id'], a.uid)
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM users WHERE is_demo=1'), 2)
+
+    def test_visitor_cannot_read_change_or_delete_another_visitors_data(self):
+        a, b = self.visitor(), self.visitor('10.0.0.2')
+        cid, eid, conv, mid = self.fill(a, 'ALPHA')
+        before = a.get('/api/me/export').get_data(as_text=True)
+        for path in ('/api/collections', '/api/notes', '/api/research-notes', '/api/saved', '/api/conversations',
+                     '/api/answers/saved', '/api/me/activity', '/api/me/recent', '/api/me/export', '/api/notifications'):
+            r = b.get(path)
+            self.assertEqual(r.status_code, 200, path)
+            self.assertNotIn('ALPHA', r.get_data(as_text=True), path)
+        self.assertEqual(b.get('/api/conversations').get_json()['items'], [])
+        self.assertNotIn('ALPHA', b.get(f'/api/experiment-notes/{eid}').get_data(as_text=True))
+        for method, path, body in (('get', f'/api/collections/{cid}', None), ('get', f'/api/collections/{cid}/export', None),
+                                   ('patch', f'/api/collections/{cid}', {'name': 'taken'}), ('delete', f'/api/collections/{cid}', None),
+                                   ('post', f'/api/collections/{cid}/items', {'kind': 'report', 'id': self.NOTE_REPORT}),
+                                   ('delete', f'/api/collections/{cid}/items/report/{self.NOTE_REPORT}', None),
+                                   ('get', f'/api/conversations/{conv}', None), ('get', f'/api/conversations/{conv}/export', None),
+                                   ('delete', f'/api/conversations/{conv}', None), ('post', f'/api/answers/{mid}/save', {}),
+                                   ('post', '/api/feedback', {'message_id': mid, 'rating': 'down'}),
+                                   ('post', '/api/assistant/ask', {'question': self.QUESTION, 'conversation_id': conv})):
+            r = getattr(b, method)(path, **({'json': body} if body is not None else {}))
+            self.assertEqual(r.status_code, 404, (method, path, r.get_json()))
+        # the same calls on B's own, empty, data leave A untouched
+        b.put(f'/api/notes/{self.NOTE_REPORT}', json={'text': ''})
+        b.put(f'/api/experiment-notes/{eid}', json={'text': ''})
+        b.delete(f'/api/saved/report/{self.NOTE_REPORT}')
+        b.delete(f'/api/answers/{mid}/save')
+        b.delete('/api/me/activity')
+        b.patch('/api/me', json={'name': 'Bee', 'prefs': {'theme': 'light', 'history': False}})
+        after = a.get('/api/me/export').get_data(as_text=True)
+        strip = lambda s: {k: v for k, v in json.loads(s).items() if k != 'exported_at'}
+        self.assertEqual(strip(after), strip(before))
+
+    def test_sessions_are_private(self):
+        a, b = self.visitor(), self.visitor('10.0.0.2')
+        mine = a.get('/api/me/sessions').get_json()['items']
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(b.delete('/api/me/sessions/' + mine[0]['id']).status_code, 404)
+        self.assertEqual(a.get('/api/me').status_code, 200)
+        self.assertEqual(b.post('/api/auth/logout').status_code, 200)
+        self.assertEqual(a.get('/api/me').status_code, 200)
+
+    def test_visitor_posts_are_visible_only_to_their_author(self):
+        a, b, u = self.visitor(), self.visitor('10.0.0.2'), self.real()
+        threads = lambda c: c.get('/api/rooms').get_json()['items'][0]['threads']
+        base = threads(self.anon)
+        pid = self.post(a, 'ALPHA post', ref_kind='report', ref_id=self.NOTE_REPORT)
+        self.assertEqual(a.post(f'/api/posts/{pid}/replies', json={'body': 'ALPHA reply'}).status_code, 201)
+        self.assertIn('ALPHA post', self.titles(a))
+        self.assertEqual(a.get(f'/api/posts/{pid}').status_code, 200)
+        self.assertEqual(threads(a), base + 1)
+        for who in (b, u, self.anon):
+            self.assertNotIn('ALPHA post', self.titles(who))
+            self.assertEqual(threads(who), base)
+            self.assertEqual(who.get(f'/api/posts/{pid}').status_code, 404)
+            self.assertNotIn('ALPHA', who.get('/api/community/recent').get_data(as_text=True))
+            self.assertEqual(who.get(f'/api/users/{a.uid}').status_code, 404)
+        for who in (b, u):
+            self.assertEqual(who.patch(f'/api/posts/{pid}', json={'title': 'mine now', 'body': 'changed by someone'}).status_code, 404)
+            self.assertEqual(who.delete(f'/api/posts/{pid}').status_code, 404)
+            self.assertEqual(who.post(f'/api/posts/{pid}/replies', json={'body': 'intrusion'}).status_code, 404)
+        self.assertEqual(u.post(f'/api/posts/{pid}/report', json={'reason': 'spam'}).status_code, 404)
+        self.assertEqual(a.get(f'/api/posts/{pid}').get_json()['post']['title'], 'ALPHA post')
+
+    def test_visitor_reply_to_a_real_post_stays_private_and_sends_nothing(self):
+        u, a = self.real(), self.visitor()
+        pid = self.post(u, 'Real thread')
+        notes = lambda: self.scalar('SELECT COUNT(*) FROM notifications WHERE user_id=?', u.uid)
+        n = notes()
+        self.assertEqual(a.post(f'/api/posts/{pid}/replies', json={'body': 'ALPHA private reply'}).status_code, 201)
+        self.assertEqual(notes(), n)
+        for who, expected in ((a, 1), (u, 0), (self.anon, 0), (self.visitor('10.0.0.2'), 0)):
+            d = who.get(f'/api/posts/{pid}').get_json()
+            self.assertEqual((len(d['replies']), d['post']['replies']), (expected, expected))
+        self.assertEqual(a.post(f'/api/posts/{pid}/report', json={'reason': 'spam'}).status_code, 403)
+        self.assertEqual(a.delete(f'/api/posts/{pid}').status_code, 404)
+
+    def test_challenges_are_per_visitor(self):
+        a, b = self.visitor(), self.visitor('10.0.0.2')
+        ch = a.get('/api/challenges').get_json()['items'][0]['id']
+        body = a.get(f'/api/challenges/{ch}').get_json()
+        answers = {q['id']: 0 for q in body['questions']}
+        self.assertEqual(a.post(f'/api/challenges/{ch}/attempts', json={'answers': answers}).status_code, 201)
+        self.assertEqual(len(a.get(f'/api/challenges/{ch}').get_json()['history']), 1)
+        self.assertEqual(b.get(f'/api/challenges/{ch}').get_json().get('history', []), [])
+
+    # ---- limits
+    def test_one_visitor_cannot_use_up_anothers_limits(self):
+        a, b = self.visitor(), self.visitor()          # same network address on purpose
+        ch = a.get('/api/challenges').get_json()['items'][0]['id']
+        attempt = lambda c: c.post(f'/api/challenges/{ch}/attempts', json={'answers': {}}).status_code
+        publish = lambda c: c.post(f'/api/rooms/{self.room()}/posts', json={'title': 'limit', 'body': 'long enough body'}).status_code
+        ask = lambda c: c.post('/api/assistant/ask', json={'question': self.QUESTION}).status_code
+        for action, limit in ((publish, 10), (attempt, 30), (ask, 20)):
+            for _ in range(limit):
+                action(a)
+            self.assertEqual(action(a), 429)
+            self.assertNotEqual(action(b), 429)
+        self.assertNotEqual(self.client().post('/api/assistant/ask', json={'question': self.QUESTION}).status_code, 429)
+
+    def test_demo_creation_is_limited_per_address_and_capped(self):
+        codes = [self.client().post('/api/auth/demo', json={}).status_code for _ in range(21)]
+        self.assertEqual((codes[:20], codes[20]), ([200] * 20, 429))
+        self.visitor('10.0.0.2')
+        with mock.patch.object(demo, 'MAX_ACTIVE', 21):
+            self.assertEqual(self.client('10.0.0.3').post('/api/auth/demo', json={}).status_code, 503)
+
+    # ---- old shared account and reserved addresses
+    def test_old_shared_account_cannot_be_reached_and_is_not_modified(self):
+        for password in ('Demo@12345', 'SomethingElse123'):
+            self.db.execute('DELETE FROM users WHERE email=?', (demo.LEGACY_EMAIL,))
+            uid = self.legacy(password)
+            token = auth.create_session(self.db, uid, 12)           # a session left over from before
+            row = dict(self.db.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone())
+            for flag in (1, 0):
+                self.db.execute('UPDATE users SET is_demo=? WHERE id=?', (flag, uid))
+                auth.LIMITER.reset()
+                r = self.client().post('/api/auth/login', json={'email': demo.LEGACY_EMAIL, 'password': password})
+                self.assertEqual(r.status_code, 401)
+                c = self.client()
+                c.set_cookie(COOKIE_NAME, token)
+                self.assertIsNone(c.get('/api/auth/me').get_json()['user'])
+                self.assertEqual(c.get('/api/me').status_code, 401)
+                self.assertEqual(self.anon.get(f'/api/users/{uid}').status_code, 404)
+            self.db.execute('UPDATE users SET is_demo=1 WHERE id=?', (uid,))
+            self.assertEqual(dict(self.db.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()), row)
+
+    def test_reserved_addresses_cannot_be_registered_or_signed_in(self):
+        for email in (demo.LEGACY_EMAIL, demo.LEGACY_EMAIL.upper(), 'demo-abc@' + demo.DOMAIN, 'x@other.ctrlspace.invalid'):
+            auth.LIMITER.reset()
+            r = self.client().post('/api/auth/register', json={'email': email, 'name': 'X', 'password': PW})
+            self.assertEqual(r.status_code, 422, email)
+        a = self.visitor()
+        email = self.scalar('SELECT email FROM users WHERE id=?', a.uid)
+        for password in ('!', '', 'Demo@12345'):
+            self.assertEqual(self.client().post('/api/auth/login', json={'email': email, 'password': password}).status_code, 401)
+
+    def test_demo_account_has_no_password_and_admin_cannot_promote_it(self):
+        a = self.visitor()
+        self.assertEqual(a.post('/api/me/password', json={'current_password': 'x', 'new_password': PW}).status_code, 403)
+        self.assertEqual(a.delete('/api/me', json={'password': 'x'}).status_code, 403)
+        adm = self.client('10.0.0.8')
+        make_admin(self.app, adm)
+        self.assertEqual(adm.post(f'/api/admin/users/{a.uid}', json={'role': 'admin'}).status_code, 404)
+        self.assertEqual(adm.post(f'/api/admin/users/{a.uid}/reset-link', json={}).status_code, 403)
+        self.assertNotIn(a.uid, [x['id'] for x in adm.get('/api/admin/users').get_json()['items']])
+
+    # ---- expiry and cleanup
+    def test_cleanup_removes_only_expired_demo_accounts_and_their_data(self):
+        old, fresh, u = self.visitor(), self.visitor('10.0.0.2'), self.real()
+        self.fill(old, 'OLD'), self.fill(fresh, 'FRESH'), self.fill(u, 'REAL')
+        self.post(old, 'old post'), self.post(u, 'real post')
+        legacy = self.legacy()
+        self.age(old.uid), self.age(u.uid, 9000), self.age(fresh.uid, 23)
+        tables = ('collections', 'notes', 'experiment_notes', 'saved_items', 'conversations', 'saved_answers', 'activity', 'sessions', 'posts', 'notifications')
+        count = lambda uid: {t: self.scalar(f'SELECT COUNT(*) FROM {t} WHERE user_id=?', uid) for t in tables}
+        keep = {uid: count(uid) for uid in (fresh.uid, u.uid)}
+        self.assertEqual(old.get('/api/me').status_code, 401)      # refused even before cleanup runs
+        self.assertEqual(demo.purge(self.db), 1)
+        self.assertEqual(count(old.uid), {t: 0 for t in tables})
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM users WHERE id IN (?,?,?)', fresh.uid, u.uid, legacy), 3)
+        self.assertEqual({uid: count(uid) for uid in keep}, keep)
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM messages m LEFT JOIN conversations c ON c.id=m.conversation_id WHERE c.id IS NULL'), 0)
+        self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_cleanup_never_cascades_into_another_persons_reply(self):
+        a, u = self.visitor(), self.real()
+        pid = self.post(a)
+        self.db.execute('INSERT INTO posts (room_id,user_id,parent_id,body,created_at) VALUES (?,?,?,?,?)',
+                        (self.room(), u.uid, pid, 'written by a real person', '2026-01-01T00:00:00+00:00'))
+        self.age(a.uid)
+        self.assertEqual(demo.purge(self.db), 0)
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM posts WHERE user_id=?', u.uid), 1)
+        self.assertEqual(a.get('/api/me').status_code, 401)
+
+    def test_cleanup_runs_by_itself_on_a_later_request(self):
+        a = self.visitor()
+        self.age(a.uid)
+        self.app.extensions['demo_purged_at'] -= 601
+        self.anon.get('/api/health')
+        self.assertEqual(self.scalar('SELECT COUNT(*) FROM users WHERE id=?', a.uid), 0)
+
+    # ---- concurrency
+    def test_concurrent_visitors_stay_isolated(self):
+        visitors = [self.visitor(f'10.1.0.{i}') for i in range(6)]
+        failures = []
+
+        def run(i, c):
+            try:
+                for n in range(4):
+                    assert c.post('/api/collections', json={'name': f'v{i}-{n}'}).status_code == 201
+                    names = [x['name'] for x in c.get('/api/collections').get_json()['items']]
+                    assert names == [f'v{i}-{k}' for k in range(n + 1)], names
+                    assert c.get('/api/me').get_json()['user']['id'] == c.uid
+            except Exception as e:      # collected so the test thread can report it
+                failures.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i, c)) for i, c in enumerate(visitors)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(failures, [])
+
+
+class DemoByEnvironment(unittest.TestCase):
+    """Development and production, on a database file that survives a restart."""
+
+    def setUp(self):
+        auth.LIMITER.reset()
+        self.path = os.path.join(tempfile.mkdtemp(), 't.db')
+        os.environ.pop('CTRLSPACE_SEED_DEMO', None)
+
+    def start(self, env, **cfg):
+        app = create_app({'DATABASE': self.path, 'ENV': env, 'COOKIE_SECURE': env == 'production', **cfg})
+        self.addCleanup(app.extensions['db'].close)
+        c = app.test_client()
+        c.environ_base['wsgi.url_scheme'] = 'https'
+        return app, c
+
+    def test_development_offers_private_demos_and_creates_no_shared_account(self):
+        app, c = self.start('development')
+        self.assertEqual(app.extensions['db'].execute('SELECT COUNT(*) FROM users').fetchone()[0], 0)
+        self.assertEqual(c.post('/api/auth/demo', json={}).status_code, 200)
+
+    def test_production_has_no_demo_and_refuses_accounts_left_from_development(self):
+        app, c = self.start('development')
+        r = c.post('/api/auth/demo', json={})
+        token = r.headers['Set-Cookie'].split(';')[0].split('=', 1)[1]
+        app.extensions['db'].execute('INSERT INTO users (email,name,pw_hash,role,created_at,is_demo) VALUES (?,?,?,?,?,1)',
+                                     (demo.LEGACY_EMAIL, 'Demo Student', auth.hash_password('Demo@12345'), 'user', '2026-01-01T00:00:00+00:00'))
+        app.extensions['db'].commit()
+        app, c = self.start('production')
+        self.assertEqual(c.post('/api/auth/demo', json={}).status_code, 404)
+        self.assertEqual(c.post('/api/auth/login', json={'email': demo.LEGACY_EMAIL, 'password': 'Demo@12345'}).status_code, 401)
+        c.set_cookie(COOKIE_NAME, token)
+        self.assertEqual(c.get('/api/me').status_code, 401)
+        self.assertEqual(app.extensions['db'].execute('SELECT COUNT(*) FROM users').fetchone()[0], 2)   # nothing deleted
+
+    def test_production_opt_in_gives_private_demos_only(self):
+        with mock.patch.dict(os.environ, {'CTRLSPACE_SEED_DEMO': 'true'}):
+            app, c = self.start('production')
+        self.assertEqual(c.post('/api/auth/demo', json={}).status_code, 200)
+        self.assertEqual(c.post('/api/auth/login', json={'email': demo.LEGACY_EMAIL, 'password': 'Demo@12345'}).status_code, 401)
+
+    def test_switching_the_demo_off_leaves_registered_users_working(self):
+        with mock.patch.dict(os.environ, {'CTRLSPACE_SEED_DEMO': 'true'}):
+            app, c = self.start('production')
+        self.assertEqual(signup(c, 'kept@example.com').status_code, 201)
+        app, c = self.start('production')
+        self.assertEqual(c.post('/api/auth/login', json={'email': 'kept@example.com', 'password': 'FlameSpread2026'}).status_code, 200)
+        self.assertEqual(c.get('/api/me').status_code, 200)
+        self.assertEqual(c.post('/api/collections', json={'name': 'Mine'}).status_code, 201)
+        self.assertEqual(c.put('/api/notes/20150019858', json={'text': 'note'}).status_code, 200)
+        self.assertEqual(c.post('/api/assistant/ask', json={'question': 'oxygen margin for PMMA rods?'}).status_code, 200)
+        self.assertEqual(c.post('/api/rooms/saffire/posts', json={'title': 'Hello', 'body': 'b'}).status_code, 201)
+        self.assertEqual(c.get('/api/me/export').status_code, 200)
+        self.assertEqual(c.post('/api/auth/logout', json={}).status_code, 200)
+
+    def test_demo_stays_off_unless_explicitly_enabled(self):
+        for env, value in (('production', None), ('production', 'TRUE'), ('production', '1'), ('Production', None), ('prod', None), ('', None)):
+            extra = {'CTRLSPACE_SEED_DEMO': value} if value else {}
+            with mock.patch.dict(os.environ, extra):
+                app, c = self.start(env)
+            self.assertEqual(c.post('/api/auth/demo', json={}).status_code, 404, (env, value))
+
+    def test_deployment_entry_point_needs_the_opt_in_even_when_env_was_forgotten(self):
+        code = ("import sys; sys.path.insert(0, r'%s'); import wsgi; "
+                "print(wsgi.app.test_client().post('/api/auth/demo', json={}).status_code)") % ROOT_DIR
+        for extra, expected in (({}, '404'), ({'CTRLSPACE_SEED_DEMO': 'true'}, '200')):
+            env = {k: v for k, v in os.environ.items() if k not in ('CTRLSPACE_ENV', 'CTRLSPACE_SEED_DEMO')}
+            env.update(extra, CTRLSPACE_DATABASE=self.path)
+            r = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, cwd=tempfile.mkdtemp())
+            self.assertEqual(r.stdout.strip().splitlines()[-1:], [expected], r.stderr[-800:])
+
+    def test_switching_the_demo_off_ends_existing_demo_sessions_at_once(self):
+        with mock.patch.dict(os.environ, {'CTRLSPACE_SEED_DEMO': 'true'}):
+            app, c = self.start('production')
+        r = c.post('/api/auth/demo', json={})
+        token = r.headers['Set-Cookie'].split(';')[0].split('=', 1)[1]
+        app, c = self.start('production')
+        c.set_cookie(COOKIE_NAME, token)
+        self.assertEqual(c.get('/api/me').status_code, 401)
+
+    def test_timer_deletes_expired_accounts_with_no_requests_at_all(self):
+        app, c = self.start('development', DEMO_PURGE_SECONDS=0.2)
+        self.addCleanup(app.extensions['demo_cleaner'].set)
+        db = app.extensions['db']
+        c.post('/api/auth/demo', json={})
+        db.execute("UPDATE users SET created_at='2026-01-01T00:00:00+00:00'")
+        db.commit()
+        for _ in range(100):
+            time.sleep(0.1)
+            with app.extensions['db_lock']:
+                left = db.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+            if not left:
+                break
+        self.assertEqual(left, 0)
+
+    def test_cleanup_ignores_accounts_that_only_look_temporary(self):
+        app, c = self.start('development')
+        db = app.extensions['db']
+        old = '2026-01-01T00:00:00+00:00'
+        rows = [('demo-real@example.com', 'user', 1), ('demo-x@' + demo.DOMAIN, 'user', 0), ('demo-y@' + demo.DOMAIN, 'admin', 1),
+                (demo.LEGACY_EMAIL, 'user', 1), ('person@example.com', 'user', 0), ('demo-z@not' + demo.DOMAIN, 'user', 1)]
+        for email, role, flag in rows:
+            db.execute('INSERT INTO users (email,name,pw_hash,role,created_at,is_demo) VALUES (?,?,?,?,?,?)', (email, 'N', '!', role, old, flag))
+        db.commit()
+        self.assertEqual(demo.purge(db), 0)
+        self.assertEqual(db.execute('SELECT COUNT(*) FROM users').fetchone()[0], len(rows))
+
+    def test_registered_users_are_untouched_by_concurrent_demo_visitors_and_cleanup(self):
+        app, _ = self.start('development')
+        db = app.extensions['db']
+
+        def client(i):
+            c = app.test_client()
+            c.environ_base['REMOTE_ADDR'] = f'10.2.0.{i}'
+            return c
+
+        u = client(1)
+        signup(u)
+        u.post('/api/collections', json={'name': 'mine'})
+        u.put('/api/notes/20150019858', json={'text': 'keep me'})
+        u.post('/api/rooms/saffire/posts', json={'title': 'real post', 'body': 'a body long enough'})
+        uid = db.execute("SELECT id FROM users WHERE email='a@example.com'").fetchone()[0]
+        tables = ('users', 'collections', 'notes', 'posts', 'activity', 'sessions', 'notifications')
+        snap = lambda: {t: [tuple(r) for r in db.execute(f'SELECT * FROM {t} WHERE {"id" if t == "users" else "user_id"}=? ORDER BY rowid', (uid,))] for t in tables}
+        before = snap()
+        failures = []
+
+        def visit(i):
+            try:
+                c = client(10 + i)
+                assert c.post('/api/auth/demo', json={}).status_code == 200
+                for n in range(3):
+                    assert c.post('/api/collections', json={'name': f'v{i}-{n}'}).status_code == 201
+                    assert c.post('/api/rooms/saffire/posts', json={'title': 'demo post', 'body': 'a body long enough'}).status_code == 201
+                c.put('/api/notes/20150019858', json={'text': ''})
+                c.delete('/api/me/activity')
+            except Exception as e:
+                failures.append(repr(e))
+
+        threads = [threading.Thread(target=visit, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(failures, [])
+        db.execute("UPDATE users SET created_at='2026-01-01T00:00:00+00:00' WHERE is_demo=1")
+        db.commit()
+        self.assertEqual(demo.purge(db), 8)
+        self.assertEqual(snap(), before)
+        self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+
+class TrustedProxies(unittest.TestCase):
+    """X-Forwarded-For counts only when the connection comes from a listed proxy."""
+    PROXY, ALICE, BOB = '10.0.0.5', '203.0.113.10', '203.0.113.20'
+
+    def setUp(self):
+        auth.LIMITER.reset()
+
+    def app(self, trusted):
+        app, _ = make(TRUSTED_PROXIES=trusted, DEMO_ENABLED=True)
+        return app
+
+    def post(self, app, path, data, peer, xff=None):
+        headers = {'X-Forwarded-For': xff} if xff else {}
+        return app.test_client().post(path, json=data, headers=headers, environ_base={'REMOTE_ADDR': peer}).status_code
+
+    def demo_until_limited(self, app, peer, xff=None):
+        codes = [self.post(app, '/api/auth/demo', {}, peer, xff) for _ in range(21)]
+        self.assertEqual(codes, [200] * 20 + [429])
+
+    def test_one_visitor_behind_the_proxy_does_not_block_another(self):
+        app = self.app(self.PROXY)
+        with app.test_client() as c:
+            signup(c, 'kept@example.com')
+        auth.LIMITER.reset()
+        rows = lambda: [tuple(r) for r in app.extensions['db'].execute('SELECT * FROM users WHERE is_demo=0')]
+        before = rows()
+        good = {'email': 'kept@example.com', 'password': 'FlameSpread2026'}
+        self.demo_until_limited(app, self.PROXY, self.ALICE)
+        for i in range(10):
+            self.post(app, '/api/auth/register', {'email': f'a{i}@x.test', 'name': 'A', 'password': 'short'}, self.PROXY, self.ALICE)
+            self.post(app, '/api/auth/login', {'email': f'a{i}@x.test', 'password': 'wrong'}, self.PROXY, self.ALICE)
+        self.assertEqual(self.post(app, '/api/auth/register', {}, self.PROXY, self.ALICE), 429)
+        self.assertEqual(self.post(app, '/api/auth/login', good, self.PROXY, self.ALICE), 429)
+        self.assertEqual(self.post(app, '/api/auth/demo', {}, self.PROXY, self.BOB), 200)
+        self.assertEqual(self.post(app, '/api/auth/login', good, self.PROXY, self.BOB), 200)
+        self.assertEqual(self.post(app, '/api/auth/register', {'email': 'bob@x.test', 'name': 'Bob', 'password': 'FlameSpread2026'}, self.PROXY, self.BOB), 201)
+        self.assertEqual(rows()[:len(before)], before)
+
+    def test_text_added_by_the_visitor_is_ignored(self):
+        app = self.app(self.PROXY)
+        codes = [self.post(app, '/api/auth/demo', {}, self.PROXY, f'198.51.100.{i}, {self.ALICE}') for i in range(21)]
+        self.assertEqual(codes[-1], 429)
+
+    def test_header_from_an_untrusted_peer_is_ignored(self):
+        for trusted in ('', self.PROXY):
+            auth.LIMITER.reset()
+            app = self.app(trusted)
+            codes = [self.post(app, '/api/auth/demo', {}, self.ALICE, f'198.51.100.{i}') for i in range(21)]
+            self.assertEqual(codes[-1], 429, trusted)
+
+    def test_an_unlisted_proxy_changes_nothing(self):
+        app = self.app('10.0.0.99')
+        self.demo_until_limited(app, self.PROXY, self.ALICE)
+        self.assertEqual(self.post(app, '/api/auth/demo', {}, self.PROXY, self.BOB), 429)
+
+    def test_chains_ranges_and_bad_headers(self):
+        seen = []
+
+        def wsgi(environ, start_response):
+            seen.append(environ['REMOTE_ADDR'])
+
+        mw = proxy.TrustedProxy(wsgi, proxy.parse_trusted('10.0.0.0/24, ::1'))
+        for peer, xff, want in (
+                ('10.0.0.5', f'{self.ALICE}, 10.0.0.7', self.ALICE),
+                ('::ffff:10.0.0.5', self.ALICE, self.ALICE),
+                ('::1', '2001:db8::1', '2001:db8::1'),
+                ('10.0.0.5', '', '10.0.0.5'),
+                ('10.0.0.5', f'{self.ALICE}, junk', '10.0.0.5'),
+                ('10.0.0.5', '10.0.0.8', '10.0.0.5'),
+                ('192.0.2.1', self.ALICE, '192.0.2.1')):
+            mw({'REMOTE_ADDR': peer, 'HTTP_X_FORWARDED_FOR': xff}, None)
+            self.assertEqual(seen[-1], want, (peer, xff))
+
+    def test_one_ipv6_network_counts_as_one_visitor(self):
+        app = self.app('')
+        codes = [self.post(app, '/api/auth/demo', {}, f'2001:db8:1:2::{i:x}') for i in range(1, 22)]
+        self.assertEqual(codes[-1], 429)
+        self.assertEqual(self.post(app, '/api/auth/demo', {}, '2001:db8:1:3::1'), 200)
+
+    def test_wide_or_impossible_values_stop_the_app(self):
+        for bad in ('0.0.0.0/1', '10.0.0.0/8', '192.168.0.0/16', '2001:db8::/64', '0.0.0.0', '::', '224.0.0.1',
+                    '::ffff:10.0.0.5', '10.0.0.5/24', ',', '127.0.0.1;10.0.0.1', '"127.0.0.1"', '127.0.0.1  # proxy'):
+            with self.assertRaises(RuntimeError, msg=bad):
+                proxy.parse_trusted(bad)
+        for good in ('', ' ', '127.0.0.1', '127.0.0.1, ::1', '10.0.0.0/24', '203.0.113.7,'):
+            proxy.parse_trusted(good)
+
+    def test_setups_that_look_wrong_are_logged_once(self):
+        def warnings(trusted, peer, xff, needle):
+            mw = proxy.TrustedProxy(lambda e, s: None, proxy.parse_trusted(trusted))
+            with mock.patch.object(proxy.log, 'warning') as w:
+                for _ in range(3):
+                    mw({'REMOTE_ADDR': peer, **({'HTTP_X_FORWARDED_FOR': xff} if xff else {})}, None)
+            self.assertEqual(w.call_count, 1 if needle else 0, (trusted, peer, xff))
+            if needle:
+                self.assertIn(needle, w.call_args[0][0])
+        warnings('', '127.0.0.1', self.ALICE, 'is not set')                 # proxy in front, setting forgotten
+        warnings('10.0.0.99', self.PROXY, self.ALICE, 'not in CTRLSPACE')   # wrong address listed
+        warnings(self.PROXY, self.PROXY, '', 'no usable')                   # proxy (or Waitress) drops the header
+        warnings(self.PROXY, self.PROXY, f'{self.ALICE}:5000', 'no usable')
+        warnings(self.PROXY, self.PROXY, self.ALICE, None)                  # correct setup
+        warnings(self.PROXY, self.ALICE, '', None)                          # direct request
+        warnings('', '127.0.0.1', '', None)                                 # local use
+
+    def test_unsafe_setting_stops_the_app(self):
+        for bad in ('*', '0.0.0.0/0', '::/0', 'localhost'):
+            with self.assertRaises(RuntimeError, msg=bad):
+                self.app(bad)
 
 
 class HealthAndReports(unittest.TestCase):
@@ -645,26 +1229,6 @@ class Migration(unittest.TestCase):
         self.assertEqual(db.execute('SELECT version FROM schema_version').fetchone()[0], 7)
         self.assertEqual(db.execute("SELECT disabled, prefs FROM users WHERE email='old@example.com'").fetchone()[:], (0, '{}'))
         self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='posts'").fetchone())
-
-    def test_demo_account_seeded_once_real_login_works_never_in_memory_or_production(self):
-        path = os.path.join(tempfile.mkdtemp(), 'demo.db')
-        app = create_app({'DATABASE': path})
-        db = app.extensions['db']
-        row = db.execute('SELECT role, category, is_demo, pw_hash FROM users WHERE email=?', (auth.DEMO_EMAIL,)).fetchone()
-        self.assertIsNotNone(row)
-        self.assertEqual((row['role'], row['category'], row['is_demo']), ('user', 'student', 1))
-        self.assertNotIn(auth.DEMO_PASSWORD, row['pw_hash'])  # never stored as plain text
-        r = app.test_client().post('/api/auth/login', json={'email': auth.DEMO_EMAIL, 'password': auth.DEMO_PASSWORD})
-        self.assertEqual((r.status_code, r.get_json()['user']['category'], r.get_json()['user']['is_demo']), (200, 'student', True))
-        self.assertEqual(db.execute('SELECT COUNT(*) FROM users WHERE email=?', (auth.DEMO_EMAIL,)).fetchone()[0], 1)
-        create_app({'DATABASE': path})  # re-opening must not duplicate or reset the account
-        self.assertEqual(db.execute('SELECT COUNT(*) FROM users WHERE email=?', (auth.DEMO_EMAIL,)).fetchone()[0], 1)
-        # never in the in-memory test harness used by every other test in this file
-        self.assertIsNone(make()[0].extensions['db'].execute('SELECT 1 FROM users WHERE email=?', (auth.DEMO_EMAIL,)).fetchone())
-        # never in production without an explicit opt-in
-        prod_path = os.path.join(tempfile.mkdtemp(), 'prod.db')
-        prod_app = create_app({'DATABASE': prod_path, 'ENV': 'production', 'COOKIE_SECURE': True})
-        self.assertIsNone(prod_app.extensions['db'].execute('SELECT 1 FROM users WHERE email=?', (auth.DEMO_EMAIL,)).fetchone())
 
 
 # ======================= v3 spec alignment =======================
